@@ -17,7 +17,12 @@
     "/.nx/workspace-data",
     ".github/scripts/garnet-*.mjs",
     ".github/workflows/garnet-*.yml",
-    ".github/workflows/merge-gate.yml"
+    ".github/workflows/merge-gate.yml",
+    ".agents/skills/garnet-runtime-review/SKILL.md",
+    ".coderabbit.yaml",
+    ".pr_agent.toml",
+    "REVIEW.md",
+    "greptile.json"
   ],
   "overrides": [
     {
