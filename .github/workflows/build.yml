@@ -8,6 +8,7 @@ on:
       - v9
       - v8
       - release/**
+      - "record-base/nextjs-proxy-trace"
   pull_request:
   merge_group:
     branches: [develop]
@@ -488,6 +489,9 @@ jobs:
     if: needs.job_plan_ci.outputs.should_run_tests == 'true'
     timeout-minutes: 10
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
     # Node 27 is an alpha: its ABI and APIs can change, so its failures must not fail the required checks.
     continue-on-error: ${{ matrix.node == '^27.0.0-0' }}
     strategy:
@@ -505,6 +509,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ env.HEAD_COMMIT }}
+      - uses: garnet-org/action@24833a47c19aad605bb10bcd9b8cad8f318ca187 # v2.6.0
+        with:
+          job_index: ${{ strategy.job-index }}
       - name: Set up repository-pinned Node.js for building
         uses: ./.github/actions/setup-node
       - name: Restore workspace dependencies
