@@ -1,0 +1,60 @@
+---
+name: bump-conventions
+description: Bump the @sentry/conventions dependency to a new version across every package in the monorepo. Use when upgrading, bumping, or aligning @sentry/conventions, or when a new @sentry/conventions release needs to be pulled into all workspaces.
+argument-hint: '[version]  # e.g. 0.16.0; defaults to latest on npm'
+---
+
+# Bump `@sentry/conventions`
+
+Bump `@sentry/conventions` across every `package.json` at once, then refresh `pnpm-lock.yaml`.
+
+## 1. Determine the target version
+
+If the user gave a version, use it. Otherwise get the latest:
+
+```bash
+npm view @sentry/conventions version
+```
+
+## 2. Update every declared version
+
+Find every `package.json` that declares `@sentry/conventions` (use the Grep tool so `node_modules` and build output are skipped automatically) and bump each to the new version. Preserve the existing version range style of each package: edit only the version number, and keep a caret range or exact pin as it is.
+
+If a file declares a different version number than the others, list it and confirm with the user before touching it. Preserve each file's trailing newline.
+
+## 3. Refresh the lockfile and build
+
+```bash
+pnpm install
+pnpm run dedupe-deps:fix
+pnpm run build:dev
+```
+
+`pnpm install` resolves every package to the new version in `pnpm-lock.yaml`. Confirm no stale `<OLD>` resolution remains:
+
+```bash
+grep -n '@sentry/conventions@' pnpm-lock.yaml
+```
+
+## 4. Check for breaking API changes
+
+A `conventions` bump can rename or remove exported attribute constants. If `pnpm run build:dev` fails, inspect the type errors and update usages in `src/` **and** `test/`.
+
+Use LSP `findReferences` on the changed export to catch every call site. Do not paper over a rename with a cast.
+
+After fixing, re-run `pnpm run build:dev` and confirm it passes before verifying, so the next step runs against fresh build output.
+
+## 5. Final verification
+
+```bash
+pnpm run fix
+pnpm run test
+```
+
+## Commit
+
+Use the `chore(deps):` prefix the repo uses for dependency bumps:
+
+```
+chore(deps): Bump `@sentry/conventions` to <NEW>
+```
