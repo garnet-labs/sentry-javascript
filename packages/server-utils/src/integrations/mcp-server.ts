@@ -1,0 +1,49 @@
+import * as diagnosticsChannel from '../utils/diagnosticsChannel';
+import type { IntegrationFn } from '@sentry/core';
+import { defineIntegration } from '@sentry/core';
+import { wrapMcpServerWithSentry } from '@sentry/core/server';
+import type { OrchestrionChannelContext } from '../orchestrion/types';
+import { CHANNELS } from '../orchestrion/channels';
+import { mcpServerModuleNames } from '../orchestrion/config/mcp-server';
+import { invokeOrchestrionInstrumentation } from '../orchestrion/instrumentation';
+import { safeChannelCallback } from '../tracing-channel';
+
+const INTEGRATION_NAME = 'McpServer';
+
+const _mcpServerIntegration = (() => {
+  return {
+    name: INTEGRATION_NAME,
+    setup(client) {
+      // `wrapMcpServerWithSentry` only patches methods on the freshly-built instance; it opens no
+      // spans itself (those come later from the wrapped transport), so it subscribes without the
+      // async-context binding.
+      invokeOrchestrionInstrumentation(client, mcpServerModuleNames, subscribe, [], {
+        requiresTracingChannelBinding: false,
+      });
+    },
+  };
+}) satisfies IntegrationFn;
+
+function subscribe(): void {
+  // Wrap each newly-constructed `McpServer` the moment its constructor returns. This is the
+  // automatic equivalent of a user calling `wrapMcpServerWithSentry(new McpServer(...))`; the
+  // wrap's own `WeakSet` guard makes a later manual call on the same instance a no-op, so the two
+  // paths coexist safely.
+  for (const channel of [CHANNELS.MCP_SERVER_V2_CONSTRUCTOR, CHANNELS.MCP_SERVER_V1_CONSTRUCTOR]) {
+    diagnosticsChannel.tracingChannel<OrchestrionChannelContext>(channel).end.subscribe(message => {
+      safeChannelCallback(() => {
+        const { self } = message as OrchestrionChannelContext;
+        if (self) {
+          wrapMcpServerWithSentry(self);
+        }
+      });
+    });
+  }
+}
+
+/**
+ * Adds tracing for MCP servers built with the MCP SDK (`@modelcontextprotocol/sdk` >=1.9.0 <2,
+ * `@modelcontextprotocol/server` >=2 <3), without wrapping them in `wrapMcpServerWithSentry`. Requires the Sentry
+ * runtime hook (`--import`) or a Sentry bundler plugin.
+ */
+export const mcpServerIntegration = /* @__PURE__ */ defineIntegration(_mcpServerIntegration);

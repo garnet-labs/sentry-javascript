@@ -1,0 +1,172 @@
+import {
+  normalizeTunnelBasePath,
+  type BuildTimeOptionsBase,
+  resolveSourceMapsFeatures,
+  stringifyForCodeInjection,
+  warnOnRemovedBuildOptions,
+} from '@sentry/core';
+import { createSentryBuildPluginManager, getDisabledSourcemapsOptions } from '@sentry/bundler-plugins/core';
+import { sentryVitePlugin } from '@sentry/bundler-plugins/vite';
+import { sentryNitroVitePlugins } from '@sentry/server-utils/nitro/vite';
+import { sentryOrchestrionPlugin } from '@sentry/server-utils/orchestrion/vite';
+import type { Plugin, UserConfig } from 'vite';
+import { getNitroRuntimeFilePath, getRuntimeRelease } from './release';
+import type { SourceMapState } from './sourceMaps';
+import { makeAddSentryVitePluginSolidStart2, makeEnableSourceMapsVitePlugin } from './sourceMaps';
+
+/**
+ * Build-time options for the Sentry SolidStart SDK on SolidStart 2.
+ */
+export type SentrySolidStartOptions = BuildTimeOptionsBase;
+
+/**
+ * Vite plugins for the Sentry SolidStart SDK. Requires SolidStart 2.
+ *
+ * On SolidStart 1, use `withSentry` in `app.config.ts` instead.
+ *
+ * @example
+ * ```typescript
+ * // vite.config.ts
+ * import { sentrySolidStart } from '@sentry/solidstart/vite';
+ * import { solidStart } from '@solidjs/start/config';
+ * import { nitro } from 'nitro/vite';
+ * import { defineConfig } from 'vite';
+ *
+ * export default defineConfig({
+ *   plugins: [
+ *     solidStart(),
+ *     sentrySolidStart({
+ *       org: 'your-org',
+ *       project: 'your-project',
+ *     }),
+ *     nitro(),
+ *   ],
+ * });
+ * ```
+ *
+ * @param options - Options to configure the Sentry Vite plugins
+ * @returns An array of Vite plugins
+ */
+export function sentrySolidStart(options: SentrySolidStartOptions = {}): Plugin[] {
+  warnOnRemovedBuildOptions(options, ['unstable_sentryVitePluginOptions']);
+
+  const runtimeRelease = getRuntimeRelease(options);
+  const plugins: Plugin[] = [
+    makeSentryNitroPlugin(runtimeRelease),
+    ...sentryNitroVitePlugins(options, createSentryBuildPluginManager),
+    makeServerEntryPlugin(),
+  ];
+
+  // Only the Nitro and server entry plugins are dev-safe; the Nitro module handles `dev` itself.
+  if (process.env.NODE_ENV === 'development') {
+    return plugins;
+  }
+
+  // Injects `diagnostics_channel` publishers into instrumented deps at build time, which is what
+  // lets `Sentry.init()` run from a bundled Nitro plugin rather than an `--import` preload.
+  plugins.push(sentryOrchestrionPlugin({ buildTimeInstrumentation: options.buildTimeInstrumentation }));
+
+  if (runtimeRelease) {
+    plugins.push(makeReleaseDefinePlugin(runtimeRelease));
+  }
+
+  // TODO(v12): Add the Sentry plugin with `sourcemaps.disable: true` too, like with the options that replace it.
+  if (resolveSourceMapsFeatures(options.sourcemaps).legacyDisable !== true) {
+    const sourceMapState: SourceMapState = { sdkEnabledSourceMaps: false };
+
+    // The bundler plugin decides on the `build.sourcemap` it finds in its own `config` hook,
+    // so the plugin that sets it has to come first.
+    plugins.push(
+      ...makeEnableSourceMapsVitePlugin(options, sourceMapState),
+      ...makeAddSentryVitePluginSolidStart2(options, sourceMapState, runtimeRelease),
+    );
+  } else {
+    // TODO: Revisit which features the plugin should run when source maps are off. For now it only injects module
+    // versions, so `modulesIntegration` reports them when `node_modules` is missing at runtime.
+    plugins.push(...sentryVitePlugin(getDisabledSourcemapsOptions({ debug: options.debug })));
+  }
+
+  return plugins;
+}
+
+const SERVER_RUNTIME_CONDITION = 'sentry-solidstart-runtime';
+
+/**
+ * Resolves `@sentry/solidstart` in server environments to the entry without the deprecated SolidStart 1
+ * `withSentry`. Its build-time imports (Sentry CLI, oxc-parser) otherwise end up in the server output:
+ * Nitro traces their native files, and Rolldown still emits the CLI's dynamic-import chunks after
+ * tree-shaking the code that imports them.
+ */
+function makeServerEntryPlugin(): Plugin {
+  return {
+    name: 'sentry-solidstart-server-entry',
+    configEnvironment(name, config) {
+      // Vite concatenates the returned conditions onto these. If none are set yet, returning one would
+      // replace Vite's defaults, so leave resolution alone.
+      if (name === 'client' || config.consumer === 'client' || !config.resolve?.conditions) {
+        return;
+      }
+
+      return { resolve: { conditions: [SERVER_RUNTIME_CONDITION] } };
+    },
+  };
+}
+
+/**
+ * Defines the release for the release middleware, which runs on the server. The client environment stays without it:
+ * there, it would change the content hashes of the chunks on every release.
+ */
+function makeReleaseDefinePlugin(release: string): Plugin {
+  return {
+    name: 'sentry-solidstart-release',
+    configEnvironment(name, config) {
+      if (name === 'client' || config.consumer === 'client') {
+        return;
+      }
+
+      return { define: { __SENTRY_SOLIDSTART_RELEASE__: stringifyForCodeInjection(release) } };
+    },
+  };
+}
+
+type ViteConfigWithNitro = UserConfig & {
+  nitro?: { baseURL?: string; runtimeConfig?: { app?: { baseURL?: string } } };
+  server?: UserConfig['server'] & { baseURL?: string };
+};
+
+/**
+ * Gives Nitro what only SolidStart knows: the base path the app is served under, for the managed tunnel, and the
+ * middleware that adds the release to the pages. `sentryNitroVitePlugins` sets up the rest of Sentry on Nitro.
+ *
+ * `enforce: 'pre'` is load-bearing: Nitro creates its instance inside its own `config` hook, so a
+ * normal-priority hook sorting after it would be read too late and silently ignored.
+ */
+function makeSentryNitroPlugin(runtimeRelease: string | undefined): Plugin {
+  return {
+    name: 'sentry-solidstart-nitro',
+    enforce: 'pre',
+    config(userConfig: ViteConfigWithNitro) {
+      const userNitro = userConfig.nitro;
+      const userNitroBaseURL = userNitro?.runtimeConfig?.app?.baseURL || userNitro?.baseURL;
+      // The Nitro runtime serves the managed tunnel under `app.baseURL`, so the browser takes the same base path: the
+      // user's Nitro base path when they set one, otherwise the one SolidStart serves the app under.
+      const tunnelBasePath = normalizeTunnelBasePath(userNitroBaseURL || userConfig.server?.baseURL || userConfig.base);
+
+      return {
+        define: { __SENTRY_SOLIDSTART_TUNNEL_BASE_PATH__: stringifyForCodeInjection(tunnelBasePath) },
+        nitro: {
+          // The Nitro runtime serves the tunnel under `app.baseURL`. Nitro sets it from Vite's `base` only since
+          // `3.0.261103-rc`, and it only feeds the OpenAPI route otherwise, so the app's base path is safe to set.
+          ...(tunnelBasePath &&
+            !userNitroBaseURL && {
+              runtimeConfig: { app: { baseURL: `${tunnelBasePath}/` } },
+            }),
+          // Adds the release to the pages for the browser SDK.
+          ...(runtimeRelease && {
+            handlers: [{ route: '/**', middleware: true, handler: getNitroRuntimeFilePath('releaseMiddleware.js') }],
+          }),
+        },
+      } as Omit<UserConfig, 'plugins'>;
+    },
+  };
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "../../node_modules/oxlint/configuration_schema.json",
+  "extends": ["../../.oxlintrc.base.json", "../../.oxlintrc.no-node-builtins.json"],
+  "env": {
+    "browser": true
+  },
+  "overrides": [
+    {
+      "files": ["src/metrics/**"],
+      "rules": {
+        "typescript/explicit-function-return-type": "off"
+      }
+    }
+  ]
+}
